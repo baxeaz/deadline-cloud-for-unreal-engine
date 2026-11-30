@@ -2,11 +2,8 @@
 
 import yaml
 import unreal
-from typing import Any
+from typing import Any, Optional
 
-from deadline.unreal_submitter.unreal_open_job.unreal_open_job import (
-    UnrealOpenJobParameterDefinition,
-)
 from deadline.unreal_submitter.unreal_open_job.unreal_open_job_step import (
     UnrealOpenJobStepParameterDefinition,
 )
@@ -41,6 +38,9 @@ class PythonYamlLibraryImplementation(unreal.PythonYamlLibrary):
         u_parameter_definition = unreal.ParameterDefinition()
         u_parameter_definition.name = job_parameter["name"]
         u_parameter_definition.type = getattr(unreal.ValueType, job_parameter["type"])
+        u_parameter_definition.allowed_values = [
+            str(value) for value in job_parameter.get("allowedValues", [])
+        ]
 
         if job_parameter.get("value") is not None:
             u_parameter_definition.value = str(job_parameter["value"])
@@ -48,9 +48,12 @@ class PythonYamlLibraryImplementation(unreal.PythonYamlLibrary):
         elif job_parameter.get("default") is not None:
             u_parameter_definition.value = str(job_parameter["default"])
 
-        # Map userInterface.control to UserInterfaceControl enum
-        if "userInterface" in job_parameter and "control" in job_parameter["userInterface"]:
-            control_value = job_parameter["userInterface"]["control"]
+        # OpenJD defaults to a dropdown when choices are provided, including
+        # when userInterface itself is absent. Explicit controls take precedence.
+        control_value = job_parameter.get("userInterface", {}).get("control")
+        if control_value is None and u_parameter_definition.allowed_values:
+            control_value = "DROPDOWN_LIST"
+        if control_value is not None:
             # Map YAML control values to Unreal enum values
             control_mapping = {
                 "LINE_EDIT": unreal.UserInterfaceControl.LINE_EDIT,
@@ -76,18 +79,27 @@ class PythonYamlLibraryImplementation(unreal.PythonYamlLibrary):
     @staticmethod
     def step_parameter_to_u_step_task_parameter(
         step_parameter: dict[str, str],
-    ) -> unreal.StepTaskParameterDefinition:
+    ) -> Optional[unreal.StepTaskParameterDefinition]:
         """
         Convert given Step Parameter definition dictionary to unreal.StepTaskParameterDefinition.
+
+        Returns None for parameter types not supported by Unreal's ValueType enum
+        (e.g., CHUNK[INT] from OpenJD TASK_CHUNKING extension).
 
         :param step_parameter: Step Parameter definition dictionary.
         :type step_parameter: dict[str, Any]
 
-        :return: unreal.StepTaskParameterDefinition
+        :return: unreal.StepTaskParameterDefinition or None if type not supported
         """
+        param_type = step_parameter["type"]
+
+        # Skip OpenJD extension types not supported by Unreal's ValueType enum
+        if not hasattr(unreal.ValueType, param_type):
+            return None
+
         u_step_task_parameter_definition = unreal.StepTaskParameterDefinition()
         u_step_task_parameter_definition.name = step_parameter["name"]
-        u_step_task_parameter_definition.type = getattr(unreal.ValueType, step_parameter["type"])
+        u_step_task_parameter_definition.type = getattr(unreal.ValueType, param_type)
         u_step_task_parameter_definition.range = [str(v) for v in step_parameter.get("range", [])]
 
         return u_step_task_parameter_definition
@@ -119,6 +131,25 @@ class PythonYamlLibraryImplementation(unreal.PythonYamlLibrary):
 
         return u_environment
 
+    @staticmethod
+    def _read_job_parameters(path: str) -> list[unreal.ParameterDefinition]:
+        """Build unreal.ParameterDefinition list from the job template. Raise if invalid."""
+        with open(path, "r") as f:
+            job_template = yaml.safe_load(f)
+
+        if not isinstance(job_template, dict):
+            raise ValueError(f"Job template is not a mapping: {path}")
+
+        u_parameter_definitions: list[unreal.ParameterDefinition] = []
+
+        for parameter_definition in job_template.get("parameterDefinitions", []):
+            u_param = PythonYamlLibraryImplementation.job_parameter_to_u_parameter_definition(
+                parameter_definition
+            )
+            u_parameter_definitions.append(u_param.copy())
+
+        return u_parameter_definitions
+
     @unreal.ufunction(override=True)
     def open_job_file(self, path: str) -> list[unreal.ParameterDefinition]:
         """
@@ -129,18 +160,19 @@ class PythonYamlLibraryImplementation(unreal.PythonYamlLibrary):
 
         :return: list of unreal.ParameterDefinition
         """
-        with open(path, "r") as f:
-            job_template = yaml.safe_load(f)
+        return PythonYamlLibraryImplementation._read_job_parameters(path)
 
-        u_parameter_definitions: list[unreal.ParameterDefinition] = []
-
-        for parameter_definition in job_template["parameterDefinitions"]:
-            u_param = PythonYamlLibraryImplementation.job_parameter_to_u_parameter_definition(
-                parameter_definition
-            )
-            u_parameter_definitions.append(u_param.copy())
-
-        return u_parameter_definitions
+    @unreal.ufunction(override=True)
+    def read_job_file(self, path: str) -> unreal.JobTemplateReadResult:
+        """Read the job template without raising; the C++ caller reports failures."""
+        result = unreal.JobTemplateReadResult()
+        try:
+            result.parameters = PythonYamlLibraryImplementation._read_job_parameters(path)
+            result.succeeded = True
+        except Exception:
+            result.parameters = []
+            result.succeeded = False
+        return result
 
     @staticmethod
     def _load_yaml(path: str) -> dict:
@@ -433,7 +465,9 @@ class PythonYamlLibraryImplementation(unreal.PythonYamlLibrary):
             u_param = PythonYamlLibraryImplementation.step_parameter_to_u_step_task_parameter(
                 param_definition
             )
-            u_step_task_parameter_definitions.append(u_param.copy())
+            # Skip unsupported parameter types (e.g., CHUNK[INT])
+            if u_param is not None:
+                u_step_task_parameter_definitions.append(u_param.copy())
 
         u_step_struct = unreal.StepStruct()
         u_step_struct.name = step_template["name"]
@@ -488,6 +522,44 @@ class ParametersConsistencyCheckerImplementation(unreal.PythonParametersConsiste
         result.reason = consistency_check_result.reason
         return result
 
+    @staticmethod
+    def u_parameter_definition_to_dict(
+        u_parameter_definition: unreal.ParameterDefinition,
+    ) -> dict[str, Any]:
+        """Keep the raw string value: typed conversion would reject invalid saved input."""
+        return {
+            "name": u_parameter_definition.name,
+            "type": u_parameter_definition.type.name,
+            "value": u_parameter_definition.value,
+        }
+
+    @unreal.ufunction(override=True)
+    def reconcile_job_parameters(
+        self,
+        template_parameters: list[unreal.ParameterDefinition],
+        saved_parameters: list[unreal.ParameterDefinition],
+    ) -> list[unreal.ParameterDefinition]:
+        """Return template parameter copies with saved values for matching name and type."""
+        reconciled_parameters = ParametersConsistencyChecker.reconcile_job_parameters(
+            template_parameters=[
+                ParametersConsistencyCheckerImplementation.u_parameter_definition_to_dict(p)
+                for p in template_parameters
+            ],
+            saved_parameters=[
+                ParametersConsistencyCheckerImplementation.u_parameter_definition_to_dict(p)
+                for p in saved_parameters
+            ],
+        )
+
+        # Reconciled parameters follow template order; copy structs to keep UI metadata
+        u_parameter_definitions: list[unreal.ParameterDefinition] = []
+        for u_template_parameter, parameter in zip(template_parameters, reconciled_parameters):
+            u_parameter_definition = u_template_parameter.copy()
+            u_parameter_definition.value = parameter["value"]
+            u_parameter_definitions.append(u_parameter_definition)
+
+        return u_parameter_definitions
+
     @unreal.ufunction(override=True)
     def check_job_parameters_consistency(
         self, open_job: unreal.DeadlineCloudJob
@@ -503,7 +575,7 @@ class ParametersConsistencyCheckerImplementation(unreal.PythonParametersConsiste
         result = ParametersConsistencyChecker.check_job_parameters_consistency(
             job_template_path=open_job.path_to_template.file_path,
             job_parameters=[
-                UnrealOpenJobParameterDefinition.from_unreal_param_definition(param).to_dict()
+                ParametersConsistencyCheckerImplementation.u_parameter_definition_to_dict(param)
                 for param in open_job.get_job_parameters()
             ],
         )
@@ -520,18 +592,18 @@ class ParametersConsistencyCheckerImplementation(unreal.PythonParametersConsiste
         fixed_parameters = ParametersConsistencyChecker.fix_job_parameters_consistency(
             job_template_path=open_job.path_to_template.file_path,
             job_parameters=[
-                UnrealOpenJobParameterDefinition.from_unreal_param_definition(param).to_dict()
+                ParametersConsistencyCheckerImplementation.u_parameter_definition_to_dict(param)
                 for param in open_job.get_job_parameters()
             ],
         )
 
-        if fixed_parameters:
-            open_job.set_job_parameters(
-                [
-                    PythonYamlLibraryImplementation.job_parameter_to_u_parameter_definition(fixed)
-                    for fixed in fixed_parameters
-                ]
-            )
+        # Set even an empty list to clear parameters removed from the template
+        open_job.set_job_parameters(
+            [
+                PythonYamlLibraryImplementation.job_parameter_to_u_parameter_definition(fixed)
+                for fixed in fixed_parameters
+            ]
+        )
 
     @unreal.ufunction(override=True)
     def check_step_parameters_consistency(

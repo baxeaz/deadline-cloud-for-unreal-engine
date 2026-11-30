@@ -9,7 +9,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../
 # Now all other imports, including those from your project
 import boto3
 import botocore
-import deadline.client.config as config
+import contextlib
+from deadline.client import config
 import json
 import logging
 import psutil
@@ -20,6 +21,7 @@ import signal
 import subprocess
 import tempfile
 import time
+import yaml
 from scripts.build_plugin import find_engine_root
 
 # Import typing information
@@ -132,7 +134,7 @@ def delete_farm_resource_log_group_util(
             logGroupName=log_group_name, retentionInDays=retention_number_of_days
         )
     except Exception as e:
-        logger.warning(f"put_retention_policy exception {str(e)}")
+        logger.warning(f"put_retention_policy exception {e!s}")
 
 
 def cancel_pending_jobs(deadline_client: BaseClient, farm_id: str, queue_id: str) -> None:
@@ -172,7 +174,7 @@ def cancel_pending_jobs(deadline_client: BaseClient, farm_id: str, queue_id: str
             logger.info(f"Canceled {len(jobs_to_cancel)} active jobs in queue {queue_id}")
 
     except Exception as e:
-        logger.warning(f"Error checking for jobs to cancel: {str(e)}")
+        logger.warning(f"Error checking for jobs to cancel: {e!s}")
         import traceback
 
         logger.warning(f"Traceback: {traceback.format_exc()}")
@@ -198,7 +200,7 @@ def cancel_job(deadline_client: BaseClient, farm_id: str, queue_id: str, job_id:
         logger.info(f"Successfully canceled job {job_id}")
         return True
     except Exception as e:
-        logger.warning(f"Failed to cancel job {job_id}: {str(e)}")
+        logger.warning(f"Failed to cancel job {job_id}: {e!s}")
         return False
 
 
@@ -417,6 +419,98 @@ def get_build_script_args() -> List[str]:
         List of command line arguments for the build script
     """
     return ["--install", "--test", "--worker"]
+
+
+# Default OpenJD action timeouts (in seconds) of the LaunchUnrealEditor
+# environment, as defined in
+# src/unreal_plugin/Content/Python/openjd_templates/launch_ue_environment.yml:
+# - Enter: server start timeout (30s) + Unreal start timeout (86400s) + 10 minute buffer
+# - Exit: server end timeout (30s) + Unreal end timeout (30s) + 1 minute buffer
+DEFAULT_ENV_ENTER_TIMEOUT_SECONDS = 87030
+DEFAULT_ENV_EXIT_TIMEOUT_SECONDS = 120
+
+
+def get_openjd_templates_directory(ue_version: Optional[str] = None) -> str:
+    """
+    Return the OpenJD templates directory of the plugin installed in the
+    Unreal Engine.
+
+    The plugin's default OpenJD data assets store engine-relative template
+    paths (e.g. '../../Plugins/UnrealDeadlineCloudService/Content/Python/
+    openjd_templates/launch_ue_environment.yml'), so this directory is what
+    MRQ job submissions actually read their environment templates from.
+
+    Args:
+        ue_version: Optional Unreal Engine version used to locate the engine root
+
+    Returns:
+        The absolute path to the installed plugin's OpenJD templates directory
+    """
+    engine_root = find_engine_root(ue_version)
+    return os.path.join(
+        engine_root,
+        "Engine",
+        "Plugins",
+        "UnrealDeadlineCloudService",
+        "Content",
+        "Python",
+        "openjd_templates",
+    )
+
+
+def read_launch_environment_template(templates_directory: str) -> Dict[str, Any]:
+    """
+    Load and parse the LaunchUnrealEditor environment template.
+
+    Args:
+        templates_directory: The OpenJD templates directory to read from
+
+    Returns:
+        The parsed launch_ue_environment.yml template as a dictionary
+    """
+    with open(os.path.join(templates_directory, "launch_ue_environment.yml")) as f:
+        return yaml.safe_load(f)
+
+
+@contextlib.contextmanager
+def openjd_templates_with_env_enter_timeout(
+    enter_timeout_seconds: int, ue_version: Optional[str] = None
+) -> Generator[str, None, None]:
+    """
+    Temporarily override the onEnter timeout of the LaunchUnrealEditor
+    environment template of the plugin installed in the Unreal Engine, so jobs
+    submitted from Unreal embed the overridden timeout.
+
+    The template file is patched in place because the plugin's default OpenJD
+    data assets reference it by engine-relative path; redirecting
+    OPENJD_TEMPLATES_DIRECTORY has no effect on MRQ job submissions. The
+    original file is backed up and restored on exit.
+
+    Args:
+        enter_timeout_seconds: The onEnter action timeout to write into the template
+        ue_version: Optional Unreal Engine version used to locate the engine root
+
+    Yields:
+        The path to the patched template file
+    """
+    template_path = os.path.join(
+        get_openjd_templates_directory(ue_version), "launch_ue_environment.yml"
+    )
+    backup_path = template_path + ".bak"
+    shutil.copy2(template_path, backup_path)
+
+    with open(template_path) as f:
+        template = yaml.safe_load(f)
+    template["script"]["actions"]["onEnter"]["timeout"] = enter_timeout_seconds
+    with open(template_path, "w") as f:
+        yaml.safe_dump(template, f, sort_keys=False)
+    logger.info(f"Patched {template_path} with onEnter timeout of {enter_timeout_seconds} seconds")
+
+    try:
+        yield template_path
+    finally:
+        shutil.move(backup_path, template_path)
+        logger.info(f"Restored original template at {template_path}")
 
 
 def add_content_plugins_to_project(project_path: str, plugins: List[str], enabled: bool) -> None:
@@ -767,7 +861,7 @@ def wait_for_job_state(
             elapsed_time += wait_interval
 
         except Exception as e:
-            error_msg = f"Error checking job status: {str(e)}"
+            error_msg = f"Error checking job status: {e!s}"
             logger.error(error_msg)
             return False, "ERROR", error_msg
 
@@ -840,7 +934,11 @@ def run_unreal_test(request, reusable_farm_id, reusable_queue_id) -> Callable:
     """
 
     def _run_unreal_test(
-        test_path: str, uproject_file: str, deadlineargs: Optional[str] = None
+        test_path: str,
+        uproject_file: str,
+        deadlineargs: Optional[str] = None,
+        job_name: Optional[str] = None,
+        extra_test_params: Optional[Dict[str, Any]] = None,
     ) -> Tuple[bool, List[str]]:
         """
         Runs an Unreal Engine automation test and determines success or failure by analyzing output patterns
@@ -850,6 +948,9 @@ def run_unreal_test(request, reusable_farm_id, reusable_queue_id) -> Callable:
             test_path: Automation test path (e.g. "DeadlineCloud.Integration.CreateJob")
             uproject_file: Path to the uproject file
             deadlineargs: Optional arguments to pass to Deadline, defaults to basic settings if None
+            job_name: Optional name for the submitted Deadline Cloud job. Defaults to the
+                requesting pytest test's name so each job can be traced back to its test
+            extra_test_params: Optional parameters forwarded to the Unreal automation test
 
         Returns:
             Tuple of (success, output_lines) where success is a boolean indicating whether the test passed,
@@ -857,6 +958,12 @@ def run_unreal_test(request, reusable_farm_id, reusable_queue_id) -> Callable:
         """
         if deadlineargs is None:
             deadlineargs = "-NoLoadingScreen -FixedSeed -log -Unattended -MRQInstance -deterministicaudio -audiomixer"
+
+        if job_name is None:
+            job_name = request.node.name
+        # testparams is a ';'-separated 'key=value' list, so strip characters that
+        # would break its parsing. Deadline Cloud job names are capped at 128 chars.
+        job_name = re.sub(r"[;=]", "_", job_name)[:128]
 
         logger.info(f"Running unreal test with farm {reusable_farm_id} queue {reusable_queue_id}")
 
@@ -866,7 +973,20 @@ def run_unreal_test(request, reusable_farm_id, reusable_queue_id) -> Callable:
         config.set_setting("defaults.queue_id", reusable_queue_id)
         config.set_setting("settings.deadline_regions", TEST_TARGET_REGION)
 
-        test_params_str = f"-testparams=farm_id={reusable_farm_id};queue_id={reusable_queue_id}"
+        test_param_values = {
+            "farm_id": reusable_farm_id,
+            "queue_id": reusable_queue_id,
+            "job_name": job_name,
+        }
+        if extra_test_params:
+            test_param_values.update(extra_test_params)
+
+        sanitized_test_params = []
+        for key, value in test_param_values.items():
+            sanitized_key = re.sub(r"[;=]", "_", str(key))
+            sanitized_value = re.sub(r"[;=]", "_", str(value))
+            sanitized_test_params.append(f"{sanitized_key}={sanitized_value}")
+        test_params_str = f"-testparams={';'.join(sanitized_test_params)}"
 
         engine_root = find_engine_root(request.config.getoption("--ueversion"))
 
@@ -1176,7 +1296,7 @@ def reusable_s3_bucket(
             s3_client.delete_bucket(Bucket=bucket_name)
             logger.info(f"✓ Successfully deleted S3 bucket {bucket_name}")
         except Exception as e:
-            logger.warning(f"Exception during S3 bucket cleanup: {str(e)}")
+            logger.warning(f"Exception during S3 bucket cleanup: {e!s}")
     else:
         logger.info("Skipping S3 bucket cleanup (use --cleanup to clean up resources)")
 
@@ -1452,17 +1572,15 @@ def delete_fleets_util(deadline_client: BaseClient, fleet_responses: List[Dict[s
                                     f"Deleted queue-fleet association between queue {queue_id} and fleet {fleet_id}"
                                 )
                             except Exception as e:
-                                logger.warning(
-                                    f"Failed to manage queue-fleet association: {str(e)}"
-                                )
+                                logger.warning(f"Failed to manage queue-fleet association: {e!s}")
                 except Exception as e:
-                    logger.warning(f"Error listing queue-fleet associations: {str(e)}")
+                    logger.warning(f"Error listing queue-fleet associations: {e!s}")
 
                 # Now delete the fleet
                 deadline_client.delete_fleet(farmId=farm_id, fleetId=fleet_id)
                 logger.info(f"Deleted fleet {fleet_id} from farm {farm_id}")
         except Exception as e:
-            logger.warning(f"Exception occurred while deleting fleet: {str(e)}")
+            logger.warning(f"Exception occurred while deleting fleet: {e!s}")
 
 
 @pytest.fixture(scope="session")
@@ -1536,7 +1654,7 @@ def reusable_fleet_id(
             time.sleep(30)
             logger.info(f"Fleet {fleet_id} should now be active")
     except Exception as e:
-        logger.warning(f"Error checking for existing fleets: {str(e)}")
+        logger.warning(f"Error checking for existing fleets: {e!s}")
         logger.warning(f"Exception details: {type(e).__name__}")
         import traceback
 
@@ -1558,7 +1676,7 @@ def reusable_fleet_id(
             delete_fleets_util(deadline_client, [fleet_response])
             logger.info(f"✓ Successfully deleted fleet {fleet_id}")
         except Exception as e:
-            logger.warning(f"Exception during fleet cleanup: {str(e)}")
+            logger.warning(f"Exception during fleet cleanup: {e!s}")
     else:
         logger.info("Skipping fleet cleanup (use --cleanup to clean up resources)")
 
@@ -1612,7 +1730,7 @@ def create_queue_helper(
             logger.info(f"No existing test queue found in farm {farm_id}")
             return None
         except Exception as e:
-            logger.warning(f"Error checking for existing queues: {str(e)}")
+            logger.warning(f"Error checking for existing queues: {e!s}")
             return None
 
     def create_queue_func(
@@ -1670,7 +1788,7 @@ def create_queue_helper(
                 logger.info(f"✓ Successfully deleted queue {queue_id}")
             except Exception as e:
                 logger.warning(
-                    f"Exception occurred while deleting Queue {farm_id} {queue_id}: {str(e)}"
+                    f"Exception occurred while deleting Queue {farm_id} {queue_id}: {e!s}"
                 )
     else:
         logger.info("Skipping queue cleanup (use --cleanup to clean up resources)")
@@ -1754,10 +1872,10 @@ def stop_queue_fleet_associations_and_wait(
                     f"Skipping status update as current status is {current_status}, not ACTIVE"
                 )
         except Exception as e:
-            logger.error(f"Error getting or updating QFA: {str(e)}")
+            logger.error(f"Error getting or updating QFA: {e!s}")
             raise
     except Exception as e:
-        logger.error(f"Failed to stop queue fleet association: {str(e)}")
+        logger.error(f"Failed to stop queue fleet association: {e!s}")
         # Re-raise the exception so the caller knows something went wrong
         raise
 
@@ -1945,7 +2063,7 @@ def deadline_worker_agent(
                     logger.warning("Process didn't respond to SIGINT, using SIGKILL")
                     process.kill()
     except Exception as e:
-        logger.error(f"Error stopping worker agent: {str(e)}")
+        logger.error(f"Error stopping worker agent: {e!s}")
     finally:
         log_fh.close()
 
@@ -2017,7 +2135,7 @@ def reusable_queue_fleet_association(
             )
             logger.info("✓ Successfully deleted queue-fleet association")
         except Exception as e:
-            logger.warning(f"Exception during queue-fleet association cleanup: {str(e)}")
+            logger.warning(f"Exception during queue-fleet association cleanup: {e!s}")
     else:
         logger.info(
             "Skipping queue-fleet association cleanup (use --cleanup to clean up resources)"
@@ -2068,7 +2186,7 @@ def get_last_session_project_plugins(
         return plugin_names
 
     except Exception as e:
-        logger.warning(f"Error fetching job logs or extracting plugins: {str(e)}")
+        logger.warning(f"Error fetching job logs or extracting plugins: {e!s}")
         return []
 
 

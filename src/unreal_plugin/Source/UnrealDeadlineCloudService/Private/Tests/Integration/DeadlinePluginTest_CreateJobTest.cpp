@@ -547,6 +547,49 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMovieQueueCreateJobTest, "DeadlineCloud.Integr
     NewJob->SetSequence(Sequence);
     NewJob->JobName = NewJob->Sequence.GetAssetName();
 
+    bool bEnableAllProfiling = false;
+    int32 CsvCaptureFrames = 10;
+    FString TestParamsString;
+    if (FParse::Value(FCommandLine::Get(), TEXT("testparams="), TestParamsString))
+    {
+        TArray<FString> TestParamPairs;
+        TestParamsString.ParseIntoArray(TestParamPairs, TEXT(";"), true);
+        for (const FString& Pair : TestParamPairs)
+        {
+            FString Key, Value;
+            if (Pair.Split(TEXT("="), &Key, &Value) && Key == TEXT("job_name") && !Value.IsEmpty())
+            {
+                UE_LOG(LogCreateJobTest, Display, TEXT("Overriding job name with '%s'"), *Value);
+                NewJob->JobName = Value;
+                NewJob->PresetOverrides.JobSharedSettings.Name = Value;
+            }
+            else if (Key == TEXT("profiling") && Value.Equals(TEXT("all"), ESearchCase::IgnoreCase))
+            {
+                bEnableAllProfiling = true;
+            }
+            else if (Key == TEXT("csv_capture_frames"))
+            {
+                const int32 ParsedCaptureFrames = FCString::Atoi(*Value);
+                if (ParsedCaptureFrames > 0)
+                {
+                    CsvCaptureFrames = ParsedCaptureFrames;
+                }
+            }
+        }
+    }
+
+    if (bEnableAllProfiling)
+    {
+        FDeadlineCloudProfilingSettingsStruct& ProfilingSettings = NewJob->PresetOverrides.ProfilingSettings;
+        ProfilingSettings.bInsightsCpu = true;
+        ProfilingSettings.bInsightsGpu = true;
+        ProfilingSettings.bInsightsMemory = true;
+        ProfilingSettings.bCsvProfiler = true;
+        ProfilingSettings.CsvCaptureFrames = CsvCaptureFrames;
+        ProfilingSettings.bMemReport = true;
+        UE_LOG(LogCreateJobTest, Display, TEXT("Enabled all profiling settings with %d CSV capture frames"), CsvCaptureFrames);
+    }
+
     UMoviePipelineExecutorJob* QueueJob = ActiveQueue->DuplicateJob(NewJob);
     if (!QueueJob)
     {
@@ -555,14 +598,16 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMovieQueueCreateJobTest, "DeadlineCloud.Integr
     }
     UE_LOG(LogCreateJobTest, Display, TEXT("Created job from sequence"));
 
-    // Currently two "expected" warning/error messages which we should try to resolve separately, but don't currently break anything
-    // in our underlying functionality
-    // The QueueManifest message may appear 1 or 2 times depending on whether you've run the test before.
+    // Occurrences -1 suppresses these engine warnings without requiring them, so the test passes on both first-run and reruns.
+    // UE 5.4/5.5 reject negative Occurrences (must be >= 0), so we only add these on 5.6+.
+    // On 5.4/5.5 the messages may appear as warnings in the log but won't fail the test
+    // since they are not promoted to errors by the engine.
+#if ENGINE_MAJOR_VERSION > 5 || (ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 6)
     AddExpectedError(TEXT("/Engine/MovieRenderPipeline/Editor/QueueManifest"),
-        EAutomationExpectedErrorFlags::Contains, 0);
-    // The -execcmds message may appear 1 or 2 times depending on whether you've run the test before
+        EAutomationExpectedErrorFlags::Contains, -1);
     AddExpectedError(TEXT("Appearance of custom '-execcmds' argument on the Render node can cause unpredictable issues"),
-        EAutomationExpectedErrorFlags::Contains, 0);
+        EAutomationExpectedErrorFlags::Contains, -1);
+#endif
 
     // Load and use remote executor
     TSubclassOf<UMoviePipelineExecutorBase> ExecutorClass = ProjectSettings->DefaultRemoteExecutor.TryLoadClass<UMoviePipelineExecutorBase>();

@@ -19,17 +19,41 @@
 #include "AssetToolsModule.h"
 #include "PackageTools.h"
 #include "PythonAPILibraries/PythonYamlLibrary.h"
+#include "PythonAPILibraries/PythonParametersConsistencyChecker.h"
+#include "PythonAPILibraries/DeadlineCloudPreGuiHookLibrary.h"
 #include "ObjectTools.h"
 #include "UObject/SavePackage.h"
 #include "Serialization/ArchiveReplaceObjectRef.h"
 #include "Framework/MetaData/DriverMetaData.h"
+#include "Framework/Notifications/NotificationManager.h"
+#include "Widgets/Notifications/SNotificationList.h"
+#include "Misc/App.h"
+#include "Misc/MessageDialog.h"
+#include "ScopedTransaction.h"
+#include "UObject/StrongObjectPtr.h"
+#include "Containers/Ticker.h"
+#include "IPropertyUtilities.h"
+#include "Editor.h"
 
 namespace
 {
+	bool DefinitionsMatch(const TArray<FParameterDefinition>& A, const TArray<FParameterDefinition>& B)
+	{
+		return A.Num() == B.Num() && !A.ContainsByPredicate([&](const FParameterDefinition& P)
+		{
+			return !B.ContainsByPredicate([&](const FParameterDefinition& Other)
+			{
+				return P.Name == Other.Name && P.Type == Other.Type
+					&& P.UserInterfaceControl == Other.UserInterfaceControl;
+			});
+		});
+	}
+
 	inline bool MatchesSourcePath(const FSoftObjectPath& OverridePath, const UObject* SourceObj)
 	{
 		return OverridePath.IsValid() && OverridePath == FSoftObjectPath(SourceObj);
 	}
+
 }
 
 UMoviePipelineDeadlineCloudExecutorJob::UMoviePipelineDeadlineCloudExecutorJob()
@@ -231,12 +255,24 @@ FDeadlineCloudJobPresetStruct UMoviePipelineDeadlineCloudExecutorJob::GetDeadlin
 		&PresetOverrides.JobAttachments.OutputDirectories,
 		&ReturnValue.JobAttachments.OutputDirectories
 	);
+
+	GetPresetStructWithOverrides(
+		FDeadlineCloudProfilingSettingsStruct::StaticStruct(),
+		&PresetOverrides.ProfilingSettings,
+		&ReturnValue.ProfilingSettings
+	);
 	return ReturnValue;
 }
 
 
 FDeadlineCloudJobParametersArray UMoviePipelineDeadlineCloudExecutorJob::GetParameterDefinitionWithOverrides() const
 {
+	if (!IsValid(JobPreset))
+	{
+		UE_LOG(LogTemp, Warning, TEXT("Deadline Cloud job has no valid JobPreset; returning no parameter definitions"));
+		return FDeadlineCloudJobParametersArray();
+	}
+
 	// Start with preset properties
 	FDeadlineCloudJobParametersArray ReturnValue = JobPreset->ParameterDefinition;
 	GetPresetStructWithOverrides(
@@ -429,6 +465,8 @@ void UMoviePipelineDeadlineCloudExecutorJob::UpdateInputFilesProperty()
 
 void UMoviePipelineDeadlineCloudExecutorJob::ReloadDataFromJobPreset()
 {
+	LastCheckedPluginVersion.Reset();
+	bTemplateUpdatePrompted = false;
 	PresetOverrides.JobSharedSettings = JobPreset->JobPresetStruct.JobSharedSettings;
 
 	PresetOverrides.JobAttachments.InputFiles.Files =
@@ -440,10 +478,23 @@ void UMoviePipelineDeadlineCloudExecutorJob::ReloadDataFromJobPreset()
 	PresetOverrides.JobAttachments.OutputDirectories.Directories =
 		JobPreset->JobPresetStruct.JobAttachments.OutputDirectories.Directories;
 
+	PresetOverrides.ProfilingSettings =
+		JobPreset->JobPresetStruct.ProfilingSettings;
+
 	JobTemplateOverrides.Parameters = JobPreset->GetParametersDataToOverride();
 	JobTemplateOverrides.StepsOverrides = GetStepsToOverride(JobPreset);
 	JobTemplateOverrides.EnvironmentsOverrides = GetEnvironmentsToOverride(JobPreset);
-	
+
+	// Pre-GUI hooks: inherit the source preset's applied-state alongside the values just copied above.
+	// If a data-asset panel hook already applied to JobPreset (bPreGuiHooksApplied), the values now in
+	// PresetOverrides / JobTemplateOverrides are already hooked, so the MRQ panel must NOT re-run the
+	// hook — otherwise an "adjust" hook (e.g. +10 priority) applies twice for one submission. If the
+	// preset is un-hooked (the common MRQ workflow, or a freshly-picked preset), this re-arms the latch
+	// so the next panel build applies the hook onto the freshly-loaded values; without it, a preset
+	// change would wipe the previously-applied hook values while the latch blocked re-application.
+	bPreGuiHooksApplied = JobPreset->bPreGuiHooksApplied;
+
+
 	UDeadlineCloudJobBundleLibrary* Library = UDeadlineCloudJobBundleLibrary::Get();
 	if (Library)
 	{
@@ -453,6 +504,156 @@ void UMoviePipelineDeadlineCloudExecutorJob::ReloadDataFromJobPreset()
 	{
 		UE_LOG(LogTemp, Error, TEXT("Error get DeadlineCloudJobBundleLibrary"));
 	}
+}
+
+bool UMoviePipelineDeadlineCloudExecutorJob::ReconcileJobTemplateParameters(
+	const TArray<FParameterDefinition>& TemplateParameters, bool bApply)
+{
+	auto* Checker = UPythonParametersConsistencyChecker::Get();
+	if (!IsValid(JobPreset) || !Checker)
+	{
+		return false;
+	}
+	// Preserve artist visibility choices unless template visibility itself changed.
+	TSet<FName> Hidden;
+	for (const auto& Parameter : TemplateParameters)
+	{
+		const auto* Previous = JobPreset->ParameterDefinition.Parameters.FindByPredicate(
+			[&](const FParameterDefinition& P) { return P.Name == Parameter.Name; });
+		const bool bTemplateHidden = Parameter.UserInterfaceControl == EUserInterfaceControl::HIDDEN;
+		const bool bPreviouslyHidden = Previous && Previous->UserInterfaceControl == EUserInterfaceControl::HIDDEN;
+		const bool bSavedHidden = JobPreset->GetHiddenManager().Contains(FName(*Parameter.Name));
+		if (Previous && bTemplateHidden == bPreviouslyHidden ? bSavedHidden
+			: bTemplateHidden || (Previous && !bPreviouslyHidden && bSavedHidden))
+		{
+			Hidden.Add(FName(*Parameter.Name));
+		}
+	}
+	auto PresetParameters = Checker->ReconcileJobParameters(TemplateParameters, JobPreset->ParameterDefinition.Parameters);
+	auto EditableParameters = PresetParameters.FilterByPredicate([&](const FParameterDefinition& P)
+	{
+		return !Hidden.Contains(FName(*P.Name));
+	});
+	const bool bPresetChanged = !DefinitionsMatch(PresetParameters, JobPreset->ParameterDefinition.Parameters);
+	const bool bChanged = bPresetChanged
+		|| !DefinitionsMatch(EditableParameters, JobTemplateOverrides.Parameters);
+	if (bApply && bChanged)
+	{
+		Modify();
+		// Normalize newly inherited defaults, then restore matching artist values.
+		if (auto* Library = UDeadlineCloudJobBundleLibrary::Get())
+		{
+			EditableParameters = Library->ValidateMrqJobParameters(EditableParameters);
+		}
+		JobTemplateOverrides.Parameters = Checker->ReconcileJobParameters(EditableParameters, JobTemplateOverrides.Parameters);
+		if (bPresetChanged)
+		{
+			JobPreset->Modify();
+			JobPreset->ParameterDefinition.Parameters = MoveTemp(PresetParameters);
+			JobPreset->GetHiddenManager().Hidden = MoveTemp(Hidden);
+			JobPreset->GetHiddenManager().OnChanged.ExecuteIfBound();
+		}
+	}
+	return bChanged;
+}
+
+bool UMoviePipelineDeadlineCloudExecutorJob::CheckForTemplateUpdates(
+	UMoviePipelineQueue* Queue, const FString& PluginVersion, bool bForSubmission)
+{
+	if (!Queue || PluginVersion.IsEmpty())
+	{
+		return false;
+	}
+	// Keep the queue, its jobs and referenced presets alive across the modal.
+	TStrongObjectPtr<UMoviePipelineQueue> QueueGuard(Queue);
+	TArray<UMoviePipelineDeadlineCloudExecutorJob*> PendingJobs;
+	TMap<UDeadlineCloudRenderJob*, TArray<FParameterDefinition>> Templates;
+	auto* YamlLibrary = UPythonYamlLibrary::Get();
+	int32 ChangedJobs = 0;
+	bool bAlreadyPrompted = false;
+	bool bCheckFailed = false;
+	for (auto* QueueJob : Queue->GetJobs())
+	{
+		auto* Job = Cast<UMoviePipelineDeadlineCloudExecutorJob>(QueueJob);
+		if (!Job || (bForSubmission && !Job->IsEnabled()))
+		{
+			continue;
+		}
+		if (!YamlLibrary || !UPythonParametersConsistencyChecker::Get() || !IsValid(Job->JobPreset)
+			|| !FPaths::FileExists(Job->JobPreset->PathToTemplate.FilePath))
+		{
+			UE_LOG(LogTemp, Warning, TEXT("Cannot check Deadline Cloud job template for %s; skipping this job"), *Job->JobName);
+			bCheckFailed = true;
+			continue;
+		}
+		if (!Templates.Contains(Job->JobPreset))
+		{
+			auto Result = YamlLibrary->ReadJobFile(Job->JobPreset->PathToTemplate.FilePath);
+			if (!Result.bSucceeded)
+			{
+				UE_LOG(LogTemp, Warning, TEXT("Cannot read Deadline Cloud job template for %s; skipping this job"), *Job->JobName);
+				bCheckFailed = true;
+				continue;
+			}
+			Templates.Add(Job->JobPreset, MoveTemp(Result.Parameters));
+		}
+		const bool bJobChanged = Job->ReconcileJobTemplateParameters(Templates[Job->JobPreset], false);
+		// Read current YAML even after a completed version check: studios can edit templates.
+		if (Job->LastCheckedPluginVersion == PluginVersion && !bJobChanged)
+		{
+			continue;
+		}
+		if (bJobChanged)
+		{
+			++ChangedJobs;
+			bAlreadyPrompted |= Job->bTemplateUpdatePrompted;
+		}
+		PendingJobs.Add(Job);
+	}
+	if (PendingJobs.IsEmpty())
+	{
+		return !bCheckFailed;
+	}
+	if (ChangedJobs > 0)
+	{
+		if ((!bForSubmission && bAlreadyPrompted) || FApp::IsUnattended())
+		{
+			return false;
+		}
+		// Latch before the modal: Details can rebuild while the dialog is open.
+		for (auto* QueueJob : Queue->GetJobs())
+		{
+			if (auto* Job = Cast<UMoviePipelineDeadlineCloudExecutorJob>(QueueJob); Job && (PendingJobs.Contains(Job) || (bForSubmission && !Job->IsEnabled())))
+			{
+				Job->bTemplateUpdatePrompted = true;
+			}
+		}
+		const FText Message = FText::FromString(FString::Printf(
+			TEXT("Job or preset parameters changed for %d jobs.\n\n")
+			TEXT("Update job parameters and shared job presets?\n")
+			TEXT("Removed parameters are discarded; changed types use defaults."),
+			ChangedJobs));
+		if (FMessageDialog::Open(EAppMsgType::YesNo, Message) != EAppReturnType::Yes)
+		{
+			return false;
+		}
+	}
+	const FScopedTransaction Transaction(FText::FromString(TEXT("Update Deadline Cloud job parameters")), ChangedJobs > 0);
+	for (auto* Job : PendingJobs)
+	{
+		const bool bJobChanged = Job->ReconcileJobTemplateParameters(Templates[Job->JobPreset], true);
+		if (ChangedJobs > 0)
+		{
+			Job->Modify();
+		}
+		Job->LastCheckedPluginVersion = PluginVersion;
+		if (bJobChanged)
+		{
+			Job->OnRequestDetailsRefresh.ExecuteIfBound();
+		}
+	}
+	Queue->SetIsDirty(true);
+	return !bCheckFailed;
 }
 
 void UMoviePipelineDeadlineCloudExecutorJob::GetPresetObjectsNames(const UMoviePipelineDeadlineCloudExecutorJob* MrqJob, TMap<UDataAsset*, FString>& OutPresetPackageNames)
@@ -635,6 +836,7 @@ void UMoviePipelineDeadlineCloudExecutorJob::CopyJobOverrides(UDeadlineCloudRend
 	Job->JobPresetStruct.JobAttachments.InputFiles = PresetOverrides.JobAttachments.InputFiles;
 	Job->JobPresetStruct.JobAttachments.InputDirectories = PresetOverrides.JobAttachments.InputDirectories;
 	Job->JobPresetStruct.JobAttachments.OutputDirectories = PresetOverrides.JobAttachments.OutputDirectories;
+	Job->JobPresetStruct.ProfilingSettings = PresetOverrides.ProfilingSettings;
 	Job->ParameterDefinition.Parameters = JobTemplateOverrides.Parameters;
 }
 
@@ -924,10 +1126,96 @@ void FMoviePipelineDeadlineCloudExecutorJobCustomization::CustomizeDetails(IDeta
 	DetailBuilder.GetObjectsBeingCustomized(ObjectsBeingCustomized);
 
 	MrqJob = Cast<UMoviePipelineDeadlineCloudExecutorJob>(ObjectsBeingCustomized[0].Get());
-	MrqJob->OnRequestDetailsRefresh.BindLambda([&DetailBuilder]()
+	if (MrqJob.IsValid())
+	{
+		if (auto* Library = UDeadlineCloudJobBundleLibrary::Get())
 		{
-			DetailBuilder.ForceRefreshDetails();
+			// A modal must not pump Slate events while this layout is being built.
+			FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda(
+				[Job = MrqJob, Version = Library->GetPluginVersion()](float)
+			{
+				if (!Job.IsValid() || IsEngineExitRequested())
+				{
+					return false;
+				}
+				if ((GEditor && GEditor->PlayWorld)
+					|| (FSlateApplication::IsInitialized() && FSlateApplication::Get().GetActiveModalWindow().IsValid()))
+				{
+					return true;
+				}
+				const bool bNeedsRefresh = Job->LastCheckedPluginVersion != Version
+					|| (IsValid(Job->JobPreset) && !DefinitionsMatch(
+						Job->JobPreset->GetParametersDataToOverride(), Job->JobTemplateOverrides.Parameters));
+				if (UMoviePipelineDeadlineCloudExecutorJob::CheckForTemplateUpdates(
+					Job->GetTypedOuter<UMoviePipelineQueue>(), Version) && bNeedsRefresh && Job.IsValid())
+				{
+					Job->OnRequestDetailsRefresh.ExecuteIfBound();
+				}
+				return false;
+			}));
+		}
+	}
+	TWeakPtr<IPropertyUtilities> PropertyUtilities = DetailBuilder.GetPropertyUtilities();
+	MrqJob->OnRequestDetailsRefresh.BindLambda([PropertyUtilities]()
+		{
+			if (auto Utilities = PropertyUtilities.Pin())
+			{
+				Utilities->ForceRefresh();
+			}
 		});
+
+	/*
+	 * Pre-GUI hooks (MRQ path). The MRQ render submission serializes PresetOverrides (a snapshot of the
+	 * data asset taken at preset-assign time), NOT the live data asset, so the pre-GUI hook must apply
+	 * here to reach an MRQ render — running it only on the data-asset editor panel
+	 * (FDeadlineCloudJobDetails) misses this primary submission path. We run env-sourced hooks once per
+	 * executor-job instance and pre-populate PresetOverrides.JobSharedSettings (+ JobTemplateOverrides
+	 * parameters) before the field widgets below are built.
+	 *
+	 * Panel-tied by design: the hook fires when a job's Details panel is built (i.e. the job is opened in
+	 * the MRQ), matching the cross-DCC "pre-GUI" contract that hooks pre-populate the fields the artist
+	 * reviews before editing. A Render (Remote) submits every queue job (remote_executor iterates
+	 * pipeline_queue.get_jobs()), so a job that is never opened is submitted with its un-hooked
+	 * PresetOverrides. This is intentional — there is deliberately no submit-time hook entry point, as a
+	 * submit-time hook could not pre-populate what the artist reviews. The common single-job workflow
+	 * (open the job, review the hooked values, submit) is unaffected.
+	 *
+	 * The bPreGuiHooksApplied latch is set only INSIDE the Get() success branch (the Python impl only
+	 * exists once init_unreal has registered it) and BEFORE RunPreGuiHooks, so a panel rebuild triggered
+	 * while the confirmation modal is up re-enters with the latch already set and cannot double-run.
+	 */
+	// JobPreset must be non-null: we only pre-populate an MRQ job that has a preset (matching the JobPreset
+	// guards on the save/reset handlers); JobTemplateOverrides.Parameters is populated from the preset by
+	// ReloadDataFromJobPreset. A saved queue whose preset asset was deleted/failed to load, or a job
+	// constructed outside a live engine, can reach CustomizeDetails with a null preset.
+	if (MrqJob.IsValid() && MrqJob->JobPreset && !MrqJob->bPreGuiHooksApplied)
+	{
+		if (UDeadlineCloudPreGuiHookLibrary* HookLibrary = UDeadlineCloudPreGuiHookLibrary::Get())
+		{
+			MrqJob->bPreGuiHooksApplied = true;
+			// Pass the current job state (from the preset-override snapshot the MRQ render actually
+			// submits) so hooks can adjust (not just set) it — see RunPreGuiHooks. Seed the parameter
+			// context from JobTemplateOverrides.Parameters — the SAME hidden-item-filtered list
+			// ApplyOutputToParameters writes back to below — so a hook only sees parameters it can
+			// actually override. GetParameterDefinitionWithOverrides() would start from the unfiltered
+			// JobPreset->ParameterDefinition, so a hidden template parameter would be visible in the
+			// context yet absent from the apply list, producing a spurious "not applied" warning.
+			const FDeadlineCloudPreGuiHookOutput HookOutput =
+				HookLibrary->RunPreGuiHooks(
+					MrqJob->PresetOverrides.JobSharedSettings.Name,
+					MrqJob->PresetOverrides.JobSharedSettings.Priority,
+					MrqJob->JobTemplateOverrides.Parameters);
+			if (HookOutput.bRan)
+			{
+				TArray<FString> Unapplied = HookOutput.UnappliedKeys;
+				UDeadlineCloudPreGuiHookLibrary::ApplyOutputToSharedSettings(
+					MrqJob->PresetOverrides.JobSharedSettings, HookOutput, Unapplied);
+				UDeadlineCloudPreGuiHookLibrary::ApplyOutputToParameters(
+					MrqJob->JobTemplateOverrides.Parameters, HookOutput, Unapplied);
+				UDeadlineCloudPreGuiHookLibrary::NotifyUnappliedKeys(Unapplied);
+			}
+		}
+	}
 
 	for (auto& Property : OutMrpCategoryProperties)
 	{

@@ -19,6 +19,7 @@
 #include "PropertyEditorModule.h"
 #include "IDetailsView.h"
 #include "PythonAPILibraries/PythonParametersConsistencyChecker.h"
+#include "PythonAPILibraries/DeadlineCloudPreGuiHookLibrary.h"
 #include "IDetailChildrenBuilder.h"
 #include "Misc/MessageDialog.h"
 #include "DeadlineCloudJobSettings/DeadlineCloudDetailsWidgetsHelper.h"
@@ -27,9 +28,12 @@
 #include "DeadlineCloudJobSettings/DeadlineCloudJobPresetDetailsCustomization.h"
 #include "DeadlineCloudJobSettings/DeadlineCloudEnvironmentOverrideCustomization.h"
 #include "Framework/MetaData/DriverMetaData.h"
+#include "Framework/Notifications/NotificationManager.h"
+#include "Widgets/Notifications/SNotificationList.h"
+#include "Misc/Paths.h"
+#include "PythonAPILibraries/PythonYamlLibrary.h"
 
 #define LOCTEXT_NAMESPACE "JobDetails"
-
 
 
 /*Details*/
@@ -46,6 +50,40 @@ void FDeadlineCloudJobDetails::CustomizeDetails(IDetailLayoutBuilder& DetailBuil
     TArray<TWeakObjectPtr<UObject>> ObjectsBeingCustomized;
     MainDetailLayout->GetObjectsBeingCustomized(ObjectsBeingCustomized);
     Settings = Cast<UDeadlineCloudJob>(ObjectsBeingCustomized[0].Get());
+
+    /*
+     * Pre-GUI hooks: run environment-sourced pre-GUI hooks once per job instance and apply their
+     * output onto the Job Shared Settings before the panel widgets are built, so studios can
+     * pre-populate the job (name/priority/etc.) the artist is about to see and edit. This is the
+     * true "pre-GUI" hook point for Unreal.
+     *
+     * The bPreGuiHooksApplied guard makes this run at most once per job instance (artist edits on
+     * later panel rebuilds are preserved). We mutate the job here, BEFORE the field widgets below
+     * are built, so they read the hook-populated values directly — no ForceRefreshDetails needed
+     * (and OnPathChanged is not yet bound at this point). Runs on the game thread (Slate).
+     *
+     * The latch is set only INSIDE the Get() success branch: UDeadlineCloudPreGuiHookLibrary::Get()
+     * returns the Python-registered implementation, which only exists once init_unreal.py has
+     * imported pre_gui_hook_library. If the panel is customized before that registration (Get() ==
+     * nullptr), we leave the latch clear so the hooks get another chance on a later panel rebuild
+     * rather than being permanently disabled for this job instance.
+     */
+    if (Settings.IsValid() && !Settings->bPreGuiHooksApplied)
+    {
+        if (UDeadlineCloudPreGuiHookLibrary* HookLibrary = UDeadlineCloudPreGuiHookLibrary::Get())
+        {
+            Settings->bPreGuiHooksApplied = true;
+            // Pass the current job state so hooks can adjust (not just set) it — see RunPreGuiHooks.
+            const FDeadlineCloudPreGuiHookOutput HookOutput =
+                HookLibrary->RunPreGuiHooks(
+                    Settings->JobPresetStruct.JobSharedSettings.Name,
+                    Settings->JobPresetStruct.JobSharedSettings.Priority,
+                    Settings->GetJobParameters());
+            const TArray<FString> Unapplied =
+                UDeadlineCloudPreGuiHookLibrary::ApplyOutputToJob(Settings.Get(), HookOutput);
+            UDeadlineCloudPreGuiHookLibrary::NotifyUnappliedKeys(Unapplied);
+        }
+    }
 
     TSharedPtr<FDeadlineCloudDetailsWidgetsHelper::SConsistencyWidget> ConsistencyUpdateWidget;
     FParametersConsistencyCheckResult result;
@@ -364,6 +402,20 @@ FDeadlineCloudJobParametersArrayBuilder::FDeadlineCloudJobParametersArrayBuilder
     ArrayProperty(InPropertyHandle->AsArray()),
     BaseProperty(InPropertyHandle)
 {
+    // Older serialized presets/queues do not contain AllowedValues. Read UI
+    // metadata once per builder from the template without changing saved values.
+    UDeadlineCloudJob* SourceJob = FDeadlineCloudDetailsWidgetsHelper::GetPropertyOuter<UDeadlineCloudJob>(InPropertyHandle);
+    if (auto ExecutorJob = FDeadlineCloudDetailsWidgetsHelper::GetMrqJob(InPropertyHandle))
+    {
+        SourceJob = ExecutorJob->JobPreset;
+    }
+    if (IsValid(SourceJob) && FPaths::FileExists(SourceJob->PathToTemplate.FilePath))
+    {
+        if (auto Library = UPythonYamlLibrary::Get())
+        {
+            TemplateParameters = Library->OpenJobFile(SourceJob->PathToTemplate.FilePath);
+        }
+    }
 }
 
 
@@ -395,6 +447,25 @@ void FDeadlineCloudJobParametersArrayBuilder::GenerateWrapperStructHeaderRowCont
         ];
 }
 
+const FString* FDeadlineCloudJobParametersArrayBuilder::GetMrqDefaultValue(const FString& ParameterName) const
+{
+    if (!bMrqDefaultsLoaded)
+    {
+        if (MrqJob && IsValid(MrqJob->JobPreset))
+        {
+            if (auto* Library = UPythonYamlLibrary::Get())
+            {
+                bMrqDefaultsLoaded = true;
+                for (const auto& Parameter : Library->OpenJobFile(MrqJob->JobPreset->PathToTemplate.FilePath))
+                {
+                    MrqDefaults.Add(Parameter.Name, Parameter.Value);
+                }
+            }
+        }
+    }
+    return MrqDefaults.Find(ParameterName);
+}
+
 bool FDeadlineCloudJobParametersArrayBuilder::IsResetToDefaultVisible(TSharedPtr<IPropertyHandle> PropertyHandle, FString InParameterName) const
 {
     if (!PropertyHandle.IsValid())
@@ -402,8 +473,15 @@ bool FDeadlineCloudJobParametersArrayBuilder::IsResetToDefaultVisible(TSharedPtr
         return false;
     }
 
-    auto OuterJob = FDeadlineCloudDetailsWidgetsHelper::GetPropertyOuter<UDeadlineCloudJob>(PropertyHandle.ToSharedRef());
+    if (MrqJob)
+    {
+        const FString* DefaultValue = GetMrqDefaultValue(InParameterName);
+        FString CurrentValue;
+        PropertyHandle->GetValue(CurrentValue);
+        return DefaultValue && !CurrentValue.Equals(*DefaultValue);
+    }
 
+    auto OuterJob = FDeadlineCloudDetailsWidgetsHelper::GetPropertyOuter<UDeadlineCloudJob>(PropertyHandle.ToSharedRef());
     if (!IsValid(OuterJob))
     {
         return false;
@@ -423,8 +501,16 @@ void FDeadlineCloudJobParametersArrayBuilder::ResetToDefaultHandler(TSharedPtr<I
         return;
     }
 
-    auto OuterJob = FDeadlineCloudDetailsWidgetsHelper::GetPropertyOuter<UDeadlineCloudJob>(PropertyHandle.ToSharedRef());
+    if (MrqJob)
+    {
+        if (const FString* DefaultValue = GetMrqDefaultValue(InParameterName))
+        {
+            PropertyHandle->SetValue(*DefaultValue);
+        }
+        return;
+    }
 
+    auto OuterJob = FDeadlineCloudDetailsWidgetsHelper::GetPropertyOuter<UDeadlineCloudJob>(PropertyHandle.ToSharedRef());
     if (!IsValid(OuterJob))
     {
         return;
@@ -487,9 +573,9 @@ void FDeadlineCloudJobParametersArrayBuilder::OnGenerateEntry(TSharedRef<IProper
     NameHandle->GetValue(ParameterName);
 
     const TSharedPtr<IPropertyHandle> ValueHandle = ElementProperty->GetChildHandle("Value", false);
-    if (!NameHandle.IsValid())
+    if (!ValueHandle.IsValid())
     {
-        UE_LOG(LogTemp, Error, TEXT("FDeadlineCloudStepParametersArrayBuilder Name handle is not valid"));
+        UE_LOG(LogTemp, Error, TEXT("FDeadlineCloudJobParametersArrayBuilder Value handle is not valid"));
         return;
     }
 
@@ -497,7 +583,7 @@ void FDeadlineCloudJobParametersArrayBuilder::OnGenerateEntry(TSharedRef<IProper
 
     auto OuterJob = FDeadlineCloudDetailsWidgetsHelper::GetPropertyOuter<UDeadlineCloudJob>(ElementProperty);
   
-    if (IsValid(OuterJob))
+    if (IsValid(OuterJob) || (MrqJob && IsValid(MrqJob->JobPreset)))
     {
         const FResetToDefaultOverride ResetDefaultOverride = FResetToDefaultOverride::Create(
             FIsResetToDefaultVisible::CreateSP(this, &FDeadlineCloudJobParametersArrayBuilder::IsResetToDefaultVisible, ParameterName),
@@ -518,7 +604,41 @@ void FDeadlineCloudJobParametersArrayBuilder::OnGenerateEntry(TSharedRef<IProper
     TSharedPtr<SWidget> ValueWidget;
 
     PropertyRow.GetDefaultWidgets(NameWidget, ValueWidget);
-    ValueWidget = FDeadlineCloudDetailsWidgetsHelper::CreatePropertyWidgetByType(ValueHandle, Type, EValueValidationType::JobParameterValue);
+    FParameterDefinition Parameter;
+    Parameter.Type = Type;
+    const auto TemplateParameter = TemplateParameters.FindByPredicate([&](const FParameterDefinition& Candidate)
+    {
+        return Candidate.Name == ParameterName && Candidate.Type == Type;
+    });
+    if (TemplateParameter)
+    {
+        Parameter = *TemplateParameter;
+    }
+    else
+    {
+        // Also support parameters supplied programmatically without a template.
+        const auto ControlHandle = ElementProperty->GetChildHandle(GET_MEMBER_NAME_CHECKED(FParameterDefinition, UserInterfaceControl));
+        uint8 Control = static_cast<uint8>(EUserInterfaceControl::LINE_EDIT);
+        if (ControlHandle.IsValid() && ControlHandle->GetValue(Control) == FPropertyAccess::Success)
+        {
+            Parameter.UserInterfaceControl = static_cast<EUserInterfaceControl>(Control);
+        }
+        const auto ChoicesHandle = ElementProperty->GetChildHandle(GET_MEMBER_NAME_CHECKED(FParameterDefinition, AllowedValues));
+        if (ChoicesHandle.IsValid() && ChoicesHandle->AsArray().IsValid())
+        {
+            uint32 Count = 0;
+            ChoicesHandle->AsArray()->GetNumElements(Count);
+            for (uint32 Index = 0; Index < Count; ++Index)
+            {
+                FString Choice;
+                if (ChoicesHandle->AsArray()->GetElement(Index)->GetValue(Choice) == FPropertyAccess::Success)
+                {
+                    Parameter.AllowedValues.Add(Choice);
+                }
+            }
+        }
+    }
+    ValueWidget = FDeadlineCloudDetailsWidgetsHelper::CreateJobParameterWidget(ValueHandle, Parameter);
 	FName Tag = FName("JobParameter." + ParameterName);
 	ValueWidget->AddMetadata(FDriverMetaData::Id(Tag));
 

@@ -28,11 +28,37 @@ classifiers = [
 ]
 
 dependencies = [
-    "deadline >= 0.59,< 0.61",
+    # 0.60.4 is the floor because AWS Console sign-in landed there and nowhere earlier:
+    # 0.60.1 through 0.60.3 have no AWS_CONSOLE_LOGIN credentials source, and do not
+    # declare a `console` extra at all.
+    #
+    # The console extra is deliberately NOT requested here. It is only needed by the
+    # submitter, and it pulls awscrt, a compiled wheel. These base dependencies are
+    # resolved into the adaptor package by scripts/create_adaptor_packaging_artifact.sh
+    # with --only-binary=:all: --platform <tag>, and no awscrt wheel satisfying the
+    # 0.28.4 floor exists for the macosx_10_9_x86_64 tag that script uses -- pip walks
+    # back to 0.25.7, which has no usable crypto support, so console sign-in would
+    # appear installed and silently not work. The adaptor never takes the console
+    # path anyway: it runs on a worker with host-provided credentials. The submitter
+    # install paths request the extra themselves: the dependency bundle in depsBundle.py,
+    # the .uplugin in its PythonRequirements, and direct pip installs through this
+    # package's own `console` extra (declared below).
+    "deadline >= 0.60.4,< 0.61",
     "openjd-adaptor-runtime >= 0.9.4,< 0.10",
-    "openjd-model >= 0.10.0, < 0.11",
-    'p4python == 2026.1.2974490; python_version >= "3.10"',
+    "openjd-model >= 0.10.0, < 0.15",
+    'p4python == 2026.1.3027817; python_version >= "3.10"',
     'p4python == 2025.1.2767466; python_version <  "3.10"',
+]
+
+[project.optional-dependencies]
+# Covers the documented install path that goes through pip directly rather than through
+# the .uplugin's PythonRequirements or the dependency bundle, both of which request
+# deadline's console extra themselves. An extra rather than part of dependencies because
+# those are also resolved into the adaptor package, where awscrt is unusable and
+# unavailable (see the comment above). A unit test keeps this restated range equal to the
+# deadline pin in dependencies.
+console = [
+    "deadline[console] >= 0.60.4,< 0.61",
 ]
 
 [project.urls]
@@ -106,7 +132,37 @@ follow_imports = "skip"
 line-length = 100
 
 [tool.ruff.lint]
-ignore = ["E501"]
+# ruff 0.16 dropped these pycodestyle/pyflakes rules from its defaults; they were enforced
+# before the upgrade, so keep enforcing them.
+extend-select = [
+    "E401", "E402", "E701", "E702", "E703", "E711", "E712", "E713", "E714", "E721", "E731",
+    "E741", "E742", "E743", "F403", "F405", "F406", "F722",
+]
+ignore = [
+    "E501",
+    # Rules added to ruff 0.16's defaults that this codebase does not pass yet. Every rule
+    # here either needs changes across many files or has no behavior-preserving autofix.
+    # Remove an entry once the code is fixed.
+    # Typing modernization; wide, and the py3.9 floor makes several of these unsafe.
+    "FA100", "UP006", "UP035", "UP045", "PYI041",
+    # Import sorting; touches many files.
+    "I001",
+    # Exception handling; changing these changes what gets caught or raised.
+    "BLE001", "S110", "S112", "TRY002", "TRY004", "G201",
+    # Fixes change runtime behavior and need a per-site decision.
+    "B008", "DTZ005", "PLW0602", "PLW1508", "PLW1509", "PLW1510", "RUF012", "SIM115", "UP022",
+    # setattr() with a constant is used on purpose to keep mypy quiet about module attributes.
+    "B010",
+    # Class attributes redefined on purpose so each group of tests gets its own fixture.
+    "PIE794",
+    # Style rewrites without a safe autofix.
+    "C403", "C408", "C417", "C419", "FURB192", "ISC004", "RUF059", "SIM102", "SIM113",
+    "SIM117", "SIM118", "SIM201", "UP031",
+    # Would delete noqa comments for rules that are not enabled.
+    "RUF100",
+    # Shebangs on files that are not executable.
+    "EXE001",
+]
 
 [tool.ruff.lint.isort]
 known-first-party = ["deadline", "openjd"]
@@ -166,8 +222,8 @@ source = [
 show_missing = true
 fail_under = 65
 [tool.semantic_release]
-# Can be removed or set to true once we are v1
-major_on_zero = false
+major_on_zero = true
+allow_zero_version = true
 tag_format = "{version}"
 
 [tool.semantic_release.commit_parser_options]
@@ -183,10 +239,9 @@ allowed_tags = [
     "refactor",
     "test",
 ]
-minor_tags = []
+minor_tags = ["feat"]
 patch_tags = [
   "chore",
-  "feat",
   "fix",
   "refactor",
   "perf",
