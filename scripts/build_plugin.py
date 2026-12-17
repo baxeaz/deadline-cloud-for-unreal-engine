@@ -87,6 +87,28 @@ def find_unreal_engine(folder: str, version: Optional[str] = None) -> str:
     return engine_root
 
 
+def find_engine_python(engine_root: str) -> str:
+    """
+    :return: Path to the Python interpreter bundled with the given Unreal Engine installation.
+        Older engines keep it in ThirdParty/Python3/Win64; 5.9 and later in ThirdParty/Python3/<version>/Win64.
+        If none exists, the older location is returned so callers report a path.
+    """
+
+    python_root = os.path.join(engine_root, "Engine", "Binaries", "ThirdParty", "Python3")
+    legacy = os.path.join(python_root, "Win64", "python.exe")
+    if os.path.exists(legacy):
+        return legacy
+
+    if os.path.isdir(python_root):
+        versions = [name for name in os.listdir(python_root) if _is_numeric_version(name)]
+        for name in sorted(versions, key=_version_key, reverse=True):
+            candidate = os.path.join(python_root, name, "Win64", "python.exe")
+            if os.path.exists(candidate):
+                return candidate
+
+    return legacy
+
+
 def get_plugin_folder(engine_root: str) -> str:
     """
     :return: Path to the plugin folder for UnrealDeadlineCloudService in the given Unreal Engine installation
@@ -197,9 +219,7 @@ def install_whl_to_plugin(whl_path: str, engine_root: str):
 
     plugin_folder = get_plugin_folder(engine_root)
 
-    python_path = os.path.join(
-        engine_root, "Engine", "Binaries", "ThirdParty", "Python3", "Win64", "python.exe"
-    )
+    python_path = find_engine_python(engine_root)
     if not os.path.exists(python_path):
         raise Exception(
             f"Could not find Python executable at {python_path}, please supply an --engine-root to a valid Unreal installation or set UE_INSTALL_ROOT to "
@@ -411,9 +431,7 @@ def install_worker_dependencies(engine_root: str):
     """
 
     logger.info("Installing worker dependencies...")
-    python_path = os.path.join(
-        engine_root, "Engine", "Binaries", "ThirdParty", "Python3", "Win64", "python.exe"
-    )
+    python_path = find_engine_python(engine_root)
     if not os.path.exists(python_path):
         raise Exception(
             f"Could not find Python executable at {python_path}, please supply an --engine-root to a valid Unreal installation or set UE_INSTALL_ROOT to "
@@ -450,9 +468,7 @@ def unreal_python_has_deadline_installed(engine_root: str) -> Tuple[bool, Option
     """
     if sys.platform != "win32":
         return False, None
-    python_libs_folder = os.path.join(
-        engine_root, "Engine\\Binaries\\ThirdParty\\Python3\\Win64\\Lib"
-    )
+    python_libs_folder = os.path.join(os.path.dirname(find_engine_python(engine_root)), "Lib")
     deadline_folder = os.path.join(python_libs_folder, "deadline")
 
     if os.path.exists(deadline_folder):

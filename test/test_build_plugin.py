@@ -6,6 +6,7 @@ import pytest
 
 from scripts.build_plugin import (
     build_and_install,
+    find_engine_python,
     find_unreal_engine,
     get_pywin32_requirement,
     install_whl_to_plugin,
@@ -304,3 +305,37 @@ class TestFindUnrealEngine:
         self._install(tmp_path, "5.8", "5.10")
 
         assert find_unreal_engine(str(tmp_path), "5.8") == str(tmp_path / "UE_5.8")
+
+
+class TestFindEnginePython:
+    @staticmethod
+    def _python(engine_root, *parts):
+        path = engine_root.joinpath(
+            "Engine", "Binaries", "ThirdParty", "Python3", *parts, "python.exe"
+        )
+        path.parent.mkdir(parents=True)
+        path.write_text("")
+        return str(path)
+
+    def test_older_layout(self, tmp_path):
+        expected = self._python(tmp_path, "Win64")
+
+        assert find_engine_python(str(tmp_path)) == expected
+
+    def test_versioned_layout(self, tmp_path):
+        expected = self._python(tmp_path, "3.13", "Win64")
+
+        assert find_engine_python(str(tmp_path)) == expected
+
+    def test_newest_versioned_python_wins(self, tmp_path):
+        self._python(tmp_path, "3.9", "Win64")
+        expected = self._python(tmp_path, "3.13", "Win64")
+
+        assert find_engine_python(str(tmp_path)) == expected
+
+    def test_missing_python_returns_the_older_location(self, tmp_path):
+        expected = os.path.join(
+            str(tmp_path), "Engine", "Binaries", "ThirdParty", "Python3", "Win64", "python.exe"
+        )
+
+        assert find_engine_python(str(tmp_path)) == expected
